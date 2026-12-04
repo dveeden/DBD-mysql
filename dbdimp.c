@@ -1532,6 +1532,7 @@ MYSQL *mysql_dr_connect(
 
       if(imp_dbh) {
           imp_dbh->async_query_in_flight = NULL;
+          mysql_db_async_reset(imp_dbh);
       }
     }
     else {
@@ -1801,6 +1802,7 @@ int dbd_db_disconnect(SV* dbh, imp_dbh_t* imp_dbh)
 		              imp_dbh->pmysql);
   mysql_close(imp_dbh->pmysql );
   imp_dbh->pmysql->net.fd = -1;
+  mysql_db_async_reset(imp_dbh);
 
   /* We don't free imp_dbh since a reference still exists    */
   /* The DESTROY method is the only one to 'free' memory.    */
@@ -2658,6 +2660,158 @@ int dbd_st_more_results(SV* sth, imp_sth_t* imp_sth)
 
 /**************************************************************************
  *
+ *  Asynchronous queries using the nonblocking C API of MySQL 8.0.16+
+ *
+ *  An asynchronous query moves through these states:
+ *
+ *    ASYNC_STATE_QUERY  mysql_real_query_nonblocking() sends the query and
+ *                       reads the result header
+ *    ASYNC_STATE_STORE  mysql_store_result_nonblocking() reads the rows
+ *    ASYNC_STATE_DONE   the whole result is buffered on the client
+ *    ASYNC_STATE_ERROR  the query failed, the error is set on the connection
+ *
+ *  Because the whole result is read before mysql_async_ready reports the
+ *  query as ready, mysql_async_result never blocks after that.
+ *
+ **************************************************************************/
+
+/* Free everything that belongs to the asynchronous query of a connection */
+void mysql_db_async_reset(imp_dbh_t *imp_dbh)
+{
+  if (!imp_dbh)
+    return;
+  /* Only a completely stored result is owned by us */
+  if (imp_dbh->async_result && imp_dbh->async_state == ASYNC_STATE_DONE)
+    mysql_free_result(imp_dbh->async_result);
+  imp_dbh->async_result = NULL;
+  if (imp_dbh->async_query)
+  {
+    Safefree(imp_dbh->async_query);
+    imp_dbh->async_query = NULL;
+  }
+  imp_dbh->async_query_len = 0;
+  imp_dbh->async_state = ASYNC_STATE_NONE;
+}
+
+/*
+  Can the nonblocking API be used on this connection?
+
+  The nonblocking API does not support protocol compression.
+*/
+static bool mysql_db_async_supported(MYSQL *svsock)
+{
+  return !(svsock->client_flag &
+           (CLIENT_COMPRESS | CLIENT_ZSTD_COMPRESSION_ALGORITHM));
+}
+
+/*
+  Start an asynchronous query. The query is copied, because the
+  nonblocking API needs the same buffer on every call.
+
+  Returns 0 on success and -1 on error (error is set on the connection).
+*/
+static int mysql_db_async_send(SV *h, imp_dbh_t *imp_dbh,
+                               const char *query, STRLEN len)
+{
+  dTHX;
+  enum net_async_status status;
+  void *in_flight = imp_dbh->async_query_in_flight;
+  int attempt;
+
+  for (attempt = 0; attempt < 2; attempt++)
+  {
+    /* Retry once after an automatic reconnect */
+    if (attempt)
+    {
+      if (!mysql_db_reconnect(h))
+        return -1;
+      /* Reconnecting clears the query in flight */
+      imp_dbh->async_query_in_flight = in_flight;
+    }
+
+    mysql_db_async_reset(imp_dbh);
+    Newx(imp_dbh->async_query, len + 1, char);
+    Copy(query, imp_dbh->async_query, len, char);
+    imp_dbh->async_query[len] = '\0';
+    imp_dbh->async_query_len = (unsigned long)len;
+    imp_dbh->async_state = ASYNC_STATE_QUERY;
+
+    status = mysql_real_query_nonblocking(imp_dbh->pmysql,
+                                          imp_dbh->async_query,
+                                          imp_dbh->async_query_len);
+    if (status != NET_ASYNC_ERROR)
+    {
+      if (status == NET_ASYNC_COMPLETE)
+        imp_dbh->async_state = ASYNC_STATE_STORE;
+      return 0;
+    }
+    mysql_db_async_reset(imp_dbh);
+  }
+  return -1;
+}
+
+/*
+  Make as much progress on the asynchronous query as possible.
+
+  With block set this waits until the query is done, otherwise it returns
+  as soon as the client library would have to wait for the server.
+
+  Returns 1 if the query is done (successfully or not) and 0 if not.
+*/
+static int mysql_db_async_advance(imp_dbh_t *imp_dbh, bool block)
+{
+  MYSQL *svsock = imp_dbh->pmysql;
+  enum net_async_status status;
+
+  for (;;)
+  {
+    switch (imp_dbh->async_state)
+    {
+    case ASYNC_STATE_QUERY:
+      status = mysql_real_query_nonblocking(svsock, imp_dbh->async_query,
+                                            imp_dbh->async_query_len);
+      if (status == NET_ASYNC_COMPLETE)
+      {
+        imp_dbh->async_state = ASYNC_STATE_STORE;
+        continue;
+      }
+      break;
+
+    case ASYNC_STATE_STORE:
+      status = mysql_store_result_nonblocking(svsock, &imp_dbh->async_result);
+      if (status == NET_ASYNC_COMPLETE)
+      {
+        imp_dbh->async_state = ASYNC_STATE_DONE;
+        return 1;
+      }
+      break;
+
+    default:
+      return 1;
+    }
+
+    if (status == NET_ASYNC_ERROR)
+    {
+      imp_dbh->async_state = ASYNC_STATE_ERROR;
+      return 1;
+    }
+
+    /* NET_ASYNC_NOT_READY */
+    if (!block)
+      return 0;
+
+    /*
+      The API does not tell us whether it waits to read or to write, so
+      wait for incoming data with a short timeout. The timeout limits the
+      delay when sending a large query.
+    */
+    if (svsock->net.fd != -1)
+      (void) mysql_socket_wait(svsock->net.fd, 10);
+  }
+}
+
+/**************************************************************************
+ *
  *  Name:    mysql_st_internal_execute
  *
  *  Purpose: Internal version for executing a statement, called both from
@@ -2693,6 +2847,7 @@ my_ulonglong mysql_st_internal_execute(
   char *salloc;
   int htype;
   bool async = FALSE;
+  imp_dbh_t *async_dbh = NULL;
   my_ulonglong rows= 0;
   /* thank you DBI.c for this info! */
   D_imp_xxh(h);
@@ -2717,6 +2872,7 @@ my_ulonglong mysql_st_internal_execute(
       bind_comment_placeholders= imp_dbh->bind_comment_placeholders;
     }
     async = (bool) (imp_dbh->async_query_in_flight != NULL);
+    async_dbh = imp_dbh;
   }
   /* h is a sth */
   else
@@ -2730,6 +2886,7 @@ my_ulonglong mysql_st_internal_execute(
       bind_comment_placeholders= imp_dbh->bind_comment_placeholders;
     }
     async = imp_sth->is_async;
+    async_dbh = imp_dbh;
     if(async) {
         imp_dbh->async_query_in_flight = imp_sth;
     } else {
@@ -2758,6 +2915,11 @@ my_ulonglong mysql_st_internal_execute(
   }
 
   if(async) {
+    if (async_dbh && mysql_db_async_supported(svsock))
+    {
+      rows = mysql_db_async_send(h, async_dbh, sbuf, slen) ? -2 : 0;
+    }
+    else
     if((mysql_send_query(svsock, sbuf, slen)) &&
        (!mysql_db_reconnect(h) ||
         (mysql_send_query(svsock, sbuf, slen))))
@@ -4714,9 +4876,25 @@ int mysql_db_async_result(SV* h, MYSQL_RES** resp)
   dbh->async_query_in_flight = NULL;
 
   svsock= dbh->pmysql;
-  retval= mysql_read_query_result(svsock);
+  if (dbh->async_state != ASYNC_STATE_NONE)
+  {
+    mysql_db_async_advance(dbh, TRUE);
+    retval= (dbh->async_state == ASYNC_STATE_DONE) ? 0 : 1;
+    if (!retval)
+    {
+      /* Hand over the result, it is no longer owned by the dbh */
+      *resp= dbh->async_result;
+      dbh->async_result= NULL;
+    }
+    mysql_db_async_reset(dbh);
+  }
+  else
+  {
+    retval= mysql_read_query_result(svsock);
+    if (!retval)
+      *resp= mysql_store_result(svsock);
+  }
   if(! retval) {
-    *resp= mysql_store_result(svsock);
 
     if (mysql_errno(svsock))
       do_error(h, mysql_errno(svsock), mysql_error(svsock), mysql_sqlstate(svsock));
@@ -4777,6 +4955,10 @@ int mysql_db_async_ready(SV* h)
   }
 
   if(dbh->async_query_in_flight) {
+      if(dbh->async_query_in_flight == imp_xxh &&
+         dbh->async_state != ASYNC_STATE_NONE) {
+          return mysql_db_async_advance(dbh, FALSE);
+      }
       if(dbh->async_query_in_flight == imp_xxh && dbh->pmysql->net.fd != -1) {
           int retval = mysql_socket_ready(dbh->pmysql->net.fd);
           if(retval < 0) {

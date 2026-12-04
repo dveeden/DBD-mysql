@@ -23,6 +23,20 @@
 #include <mysqld_error.h>  /* Comes MySQL */
 #include <errmsg.h> /* Comes with MySQL-devel */
 
+/* Needed for the asynchronous (nonblocking) C API */
+#if MYSQL_VERSION_ID < 80016
+#error "DBD::mysql requires a MySQL 8.0.16 or newer client library"
+#endif
+
+/* State of an asynchronous query that uses the nonblocking C API */
+enum mysql_async_state {
+  ASYNC_STATE_NONE = 0,  /* Not using the nonblocking API */
+  ASYNC_STATE_QUERY,     /* mysql_real_query_nonblocking() in progress */
+  ASYNC_STATE_STORE,     /* mysql_store_result_nonblocking() in progress */
+  ASYNC_STATE_DONE,      /* Result is available */
+  ASYNC_STATE_ERROR      /* Query failed, error is set on the connection */
+};
+
 
 #define true 1
 #define false 0
@@ -127,6 +141,10 @@ struct imp_dbh_st {
     bool use_server_side_prepare;
     bool disable_fallback_for_server_prepare;
     void* async_query_in_flight;
+    enum mysql_async_state async_state;
+    char *async_query;     /* Must stay valid while the query is in flight */
+    unsigned long async_query_len;
+    MYSQL_RES *async_result;
     bool enable_utf8;
     bool enable_utf8mb4;
     struct {
@@ -295,5 +313,7 @@ int mysql_st_free_result_sets (SV * sth, imp_sth_t * imp_sth);
 int mysql_db_async_result(SV* h, MYSQL_RES** resp);
 int mysql_db_async_ready(SV* h);
 int mysql_socket_ready(my_socket fd);
+int mysql_socket_wait(my_socket fd, int timeout_ms);
+void mysql_db_async_reset(imp_dbh_t *imp_dbh);
 
 SV* my_ulonglong2sv(pTHX_ my_ulonglong val);

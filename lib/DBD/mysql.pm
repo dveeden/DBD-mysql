@@ -1975,6 +1975,16 @@ or if an asynchronous query was not started yet.
 C<mysql_fd> returns the file descriptor number for the MySQL connection; you
 can use this in an event loop.
 
+Asynchronous queries use the nonblocking C API of the MySQL client library.
+C<mysql_async_ready> only returns true after the whole result has been
+read from the server, so C<mysql_async_result> and the fetch methods never
+block after that. Because of this, C<mysql_async_ready> can return false
+after C<mysql_fd> became readable; keep calling it until it returns true.
+Connections that use protocol compression (see C<mysql_compression>) can't
+use the nonblocking C API and fall back to the older implementation. The MySQL
+documentation lists C<LOAD DATA> as not supported by the nonblocking C API, so
+avoid running it asynchronously.
+
 Here's an example of how to use the asynchronous query interface:
 
   use feature 'say';

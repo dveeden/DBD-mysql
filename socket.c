@@ -52,3 +52,40 @@ int mysql_socket_ready(my_socket fd)
 
   return retval;
 }
+
+/*
+ * Wait until the socket is readable or until timeout_ms milliseconds have
+ * passed. Used to avoid busy looping while driving the nonblocking API.
+ *
+ * Returns 1 if the socket is readable, 0 on timeout and -errno on error.
+ */
+int mysql_socket_wait(my_socket fd, int timeout_ms)
+{
+  int retval;
+
+#ifdef _WIN32
+  struct timeval timeout;
+  fd_set fds;
+
+  FD_ZERO(&fds);
+  FD_SET(fd, &fds);
+
+  timeout.tv_sec = timeout_ms / 1000;
+  timeout.tv_usec = (timeout_ms % 1000) * 1000;
+
+  retval = select(fd+1, &fds, NULL, NULL, &timeout);
+  if (retval < 0)
+    return -WSAGetLastError();
+#else
+  struct pollfd fds;
+
+  fds.fd = fd;
+  fds.events = POLLIN;
+
+  retval = poll(&fds, 1, timeout_ms);
+  if (retval < 0)
+    return (errno == EINTR) ? 0 : -errno;
+#endif
+
+  return retval > 0 ? 1 : 0;
+}

@@ -458,8 +458,10 @@ sub Configure {
                 }
 
                 if ($param eq 'version') {
-                  if ((split(/\./, $str, 2))[0] < 8) {
-                    die "DBD::mysql requires MySQL 8.x or newer for building. Version reported by $command: $str";
+                  my ($major, $minor, $patch) = $str =~ /^(\d+)\.(\d+)\.(\d+)/;
+                  if (!defined $major ||
+                      sprintf("%03d%03d%03d", $major, $minor, $patch) lt "008000016") {
+                    die "DBD::mysql requires MySQL 8.0.16 or newer for building. Version reported by $command: $str";
                   }
                 }
 
